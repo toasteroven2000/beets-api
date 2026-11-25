@@ -90,9 +90,17 @@ _Avoid_: Event, revision
 The program making a request, named by the caller in the `X-Beets-API-Client` header. Without authentication it is a label, not proof.
 _Avoid_: User, caller
 
+**User**:
+A person beets-api knows, with its own id. A User is made the first time a request names a new `X-Beets-API-Actor` value, kept as the User's username, and found by that exact value afterwards. Audit entries and Imports point at Users, so a person's history stays theirs.
+_Avoid_: Account, member
+
 **Actor**:
-The person a Client acted for, named in the `X-Beets-API-Actor` header. beets-api does not sign anyone in, so the Client asserts it, such as beets-web reading it from the proxy that did. It is recorded on Audit entries and on each Choice of an Import, so every Library change says who made it. Empty when the Client names nobody.
-_Avoid_: User, account, Client
+The User a Client acted for, named in the `X-Beets-API-Actor` header. beets-api does not sign anyone in, so the Client asserts it, such as beets-web reading it from the proxy that did. It is recorded on Audit entries and on each Choice of an Import, both as the User and as the header value given at the time, so every Library change says who made it. Empty when the Client names nobody, and then there is no User.
+_Avoid_: Account, Client
+
+**Extension endpoint**:
+An endpoint under `/ext/` for a feature of beets-api itself that beets has no equivalent of, such as Users. Not a beets Plugin.
+_Avoid_: Plugin
 
 ### Beets extensions
 

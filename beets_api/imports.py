@@ -140,10 +140,10 @@ class ApiImportSession(ImportSession):
         self.store = store
         self.trash = trash
         self.client = caller.client
-        self.actor = caller.actor  # who started the Import
+        self.started_by = caller
         # Who gave the Choice that decided each Task, so each Library change is
         # attributed to the person who made it, not only to whoever started the Import.
-        self.actors: dict[int, str | None] = {}
+        self.deciders: dict[int, Caller] = {}
         self.mode = mode
         self.resume = resume
         self.expected: int | None = None  # Tasks beets will ask about, counted at the start
@@ -163,7 +163,8 @@ class ApiImportSession(ImportSession):
 
     def _save(self, status: str, **extra) -> None:
         result = {
-            "prompt": self.prompt, "choices": self.history, "mode": self.mode, "actor": self.actor,
+            "prompt": self.prompt, "choices": self.history, "mode": self.mode,
+            "actor": self.started_by.actor, "user_id": self.started_by.user_id,
             "expected_tasks": self.expected, "tasks_done": self.tasks_done,
         } | extra
         self.store.update(self.op_id, status, result)
@@ -182,7 +183,7 @@ class ApiImportSession(ImportSession):
             self._save("waiting_for_choice")
         answer = self.answers.get()
         if kind != "duplicate":
-            self.actors[id(task)] = answer.get("actor")
+            self.deciders[id(task)] = Caller(self.client, answer.get("actor"), answer.get("user_id"))
         self.history.append({"paths": _paths(task.paths), "kind": kind, **answer})
         self._save("running")
         if answer["action"] == "abort":
@@ -211,12 +212,14 @@ class ApiImportSession(ImportSession):
             self.prompt = None
             self.answers.put(request)
 
-    def abort(self, actor: str | None = None) -> None:
+    def abort(self, caller: Caller = Caller()) -> None:
         with self.lock:
             self.abort_requested = True
             if self.prompt is not None:
                 self.prompt = None
-                self.answers.put({"prompt_id": None, "action": "abort", "actor": actor})
+                self.answers.put(
+                    {"prompt_id": None, "action": "abort", "actor": caller.actor, "user_id": caller.user_id}
+                )
 
     def _choices(self, candidates, base: list[str]) -> list[str]:
         return (["apply"] if candidates else []) + base
@@ -254,8 +257,8 @@ class ApiImportSession(ImportSession):
             target = f"item:{task.item.id}"
             changes = ItemImport(source, match, json_value(task.item.path))
         model = target.split(":")[0]
-        actor = self.actors.get(id(task), self.actor)
-        self.store.audit(f"{model}.import", target, changes, Caller(self.client, actor), self.op_id)
+        decider = self.deciders.get(id(task), self.started_by)
+        self.store.audit(f"{model}.import", target, changes, decider, self.op_id)
         # Only the "remove" Choice deletes the duplicates from the Library.
         if getattr(task, "api_removed_duplicates", None):
             for dup in task.api_removed_duplicates:
@@ -263,7 +266,7 @@ class ApiImportSession(ImportSession):
                 self.store.audit(
                     f"{dup['model']}.remove", f"{dup['model']}:{dup['id']}",
                     Replaced(dup["fields"], target, trashed, left),
-                    Caller(self.client, dup["actor"]), self.op_id,
+                    Caller(self.client, dup["actor"], dup["user_id"]), self.op_id,
                 )
 
     def choose_match(self, task):
@@ -319,7 +322,8 @@ class ApiImportSession(ImportSession):
         if answer["action"] == "remove":
             model = "album" if task.is_album else "item"
             task.api_removed_duplicates = [
-                {"model": model, "id": d.id, "fields": to_json(d), "actor": answer.get("actor")}
+                {"model": model, "id": d.id, "fields": to_json(d),
+                 "actor": answer.get("actor"), "user_id": answer.get("user_id")}
                 for d in found_duplicates
             ]
             task.api_trashed = {}
@@ -439,15 +443,29 @@ class Imports:
             with self.lock:
                 self.active = None
 
-    def get(self, id_: int) -> dict:
+    def _load(self, id_: int) -> dict:
+        """The Import as stored, for saving back."""
         op = self.store.get(id_, KIND)
         if op is None:
             raise HTTPException(404, "import not found")
-        return op | {"undoing": id_ in self.undoing}
+        return op
+
+    def get(self, id_: int) -> dict:
+        op = self._load(id_)
+        return op | {"result": self._with_users(op["result"]), "undoing": id_ in self.undoing}
+
+    def _with_users(self, result: dict) -> dict:
+        """Each `user_id` shown as its User."""
+        choices = result.get("choices", [])
+        users = self.store.users.describe([result.get("user_id"), *(c.get("user_id") for c in choices)])
+        shown = result | {"choices": [c | {"user": users.get(c.get("user_id"))} for c in choices]}
+        if "user_id" in result:
+            shown["user"] = users.get(result["user_id"])
+        return shown
 
     def tasks(self, id_: int, states: list[str], limit: int, offset: int) -> dict:
         """The Tasks an active Import expects, in the order beets will ask. Empty once it ends."""
-        self.get(id_)
+        self._load(id_)
         if unknown := sorted(set(states) - {"done", "current", "pending"}):
             raise HTTPException(422, f"states are done, current and pending, not {unknown}")
         session = self.sessions.get(id_)
@@ -464,7 +482,7 @@ class Imports:
         }
 
     def _active_session(self, id_: int) -> ApiImportSession:
-        self.get(id_)
+        self._load(id_)
         with self.lock:
             active = self.active
         if active is None or active.op_id != id_:
@@ -472,16 +490,16 @@ class Imports:
         return active
 
     def choose(self, id_: int, request: dict, caller: Caller = Caller()) -> dict:
-        self._active_session(id_).answer(request | {"actor": caller.actor})
+        self._active_session(id_).answer(request | {"actor": caller.actor, "user_id": caller.user_id})
         return self.get(id_)
 
     def abort(self, id_: int, caller: Caller = Caller()) -> dict:
-        self._active_session(id_).abort(caller.actor)
+        self._active_session(id_).abort(caller)
         return self.get(id_)
 
     def undo_preview(self, id_: int) -> dict:
         """What undoing the Import would remove, and whether it may. Changes nothing."""
-        return self.undoer.plan(self.get(id_), self._is_active(id_))
+        return self.undoer.plan(self._load(id_), self._is_active(id_))
 
     def undo(self, id_: int, caller: Caller = Caller()) -> dict:
         """Refuse now if it is unsafe; otherwise undo in the background.
@@ -489,7 +507,7 @@ class Imports:
         Poll the Import: `undoing` is true until it finishes, then `result.undone`
         is set, or `result.undo_error` says what went wrong.
         """
-        plan = self.undoer.plan(self.get(id_), self._is_active(id_))  # reads only
+        plan = self.undoer.plan(self._load(id_), self._is_active(id_))  # reads only
         if not plan["allowed"]:
             raise HTTPException(409, "cannot undo this Import: " + "; ".join(plan["reasons"]))
         with self.lock:  # no Import starts, nor another undo runs, meanwhile
@@ -502,10 +520,10 @@ class Imports:
     def _undo(self, id_: int, caller: Caller) -> None:
         try:
             with self.lib.music_dir_context():
-                self.undoer.run(self.get(id_), False, caller)
+                self.undoer.run(self._load(id_), False, caller)
         except Exception as exc:
             log.exception("undo of import %s failed", id_)
-            op = self.get(id_)
+            op = self._load(id_)
             error = exc.detail if isinstance(exc, HTTPException) else str(exc)
             self.store.update(id_, op["status"], op["result"] | {"undo_error": error})
         finally:

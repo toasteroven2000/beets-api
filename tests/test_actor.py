@@ -54,14 +54,6 @@ def test_actor_is_trimmed_and_refused_when_unsafe(env):
     assert entries(env)[0]["actor"] is None
 
 
-def test_audit_filters_by_actor(env):
-    album = env.seed_album()
-    env.client.put(f"/albums/{album.id}/art", content=PNG, headers=as_("alice"))
-    env.client.delete(f"/albums/{album.id}/art", headers=as_("bob"))
-    assert [e["action"] for e in entries(env, actor="alice")] == ["art.upload"]
-    assert entries(env, actor="nobody") == []
-
-
 # ---- Imports: each Choice has its own Actor ----
 
 def start(env, *paths):

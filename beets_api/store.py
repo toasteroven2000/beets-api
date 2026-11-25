@@ -3,6 +3,10 @@
 `operations` holds the changing state of Modifications and Imports.
 `audit` is append-only: one Audit entry per change made to the Library,
 written as it happens. Triggers refuse any UPDATE or DELETE on it.
+`users` holds the Users that Audit entries and Imports point at.
+
+The schema is changed only by appending to MIGRATIONS; `PRAGMA user_version`
+records how many have run.
 """
 
 import json
@@ -13,9 +17,13 @@ from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
 
 from .caller import Caller
+from .users import Users
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS operations (
+# Version 1, from before migrations existed, so IF NOT EXISTS: those databases
+# already have it but no user_version. Separate statements, because executescript
+# would commit the migration's transaction.
+SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS operations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     kind TEXT NOT NULL,
     status TEXT NOT NULL,
@@ -23,9 +31,8 @@ CREATE TABLE IF NOT EXISTS operations (
     result TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS audit (
+)""",
+    """CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     recorded_at TEXT NOT NULL,
     client TEXT,
@@ -34,13 +41,97 @@ CREATE TABLE IF NOT EXISTS audit (
     target TEXT NOT NULL,
     operation_id INTEGER,
     changes TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS audit_target ON audit (target);
-CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit
-BEGIN SELECT RAISE(ABORT, 'audit is append-only'); END;
-CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit
-BEGIN SELECT RAISE(ABORT, 'audit is append-only'); END;
-"""
+)""",
+    "CREATE INDEX IF NOT EXISTS audit_target ON audit (target)",
+    """CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit
+BEGIN SELECT RAISE(ABORT, 'audit is append-only'); END""",
+    """CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit
+BEGIN SELECT RAISE(ABORT, 'audit is append-only'); END""",
+)
+NO_UPDATE_TRIGGER = SCHEMA[3]
+
+
+def _create_schema(conn: sqlite3.Connection) -> None:
+    for statement in SCHEMA:
+        conn.execute(statement)
+
+
+def _actors_seen(conn: sqlite3.Connection) -> dict[str, str]:
+    """Each Actor named before Users existed, with when it was first seen."""
+    seen: dict[str, str] = {}
+
+    def saw(actor, at):
+        if actor is not None and (actor not in seen or at < seen[actor]):
+            seen[actor] = at
+
+    for actor, at in conn.execute("SELECT actor, recorded_at FROM audit"):
+        saw(actor, at)
+    for result, at in conn.execute("SELECT result, created_at FROM operations WHERE kind = 'import'"):
+        result = json.loads(result)
+        saw(result.get("actor"), at)
+        for choice in result.get("choices", []):
+            saw(choice.get("actor"), at)
+    return seen
+
+
+def _add_users(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE users ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " username TEXT NOT NULL UNIQUE,"
+        " created_at TEXT NOT NULL)"
+    )
+    for actor, at in sorted(_actors_seen(conn).items(), key=lambda pair: pair[1]):
+        conn.execute("INSERT INTO users (username, created_at) VALUES (?, ?)", (actor, at))
+    ids = dict(conn.execute("SELECT username, id FROM users"))
+
+    conn.execute("ALTER TABLE audit ADD COLUMN user_id INTEGER REFERENCES users (id)")
+    conn.execute("CREATE INDEX audit_user ON audit (user_id)")
+    # The one change ever made to existing Audit entries: linking them to their Users.
+    conn.execute("DROP TRIGGER audit_no_update")
+    conn.execute("UPDATE audit SET user_id = (SELECT id FROM users WHERE username = audit.actor)")
+    conn.execute(NO_UPDATE_TRIGGER)
+
+    for id_, result in conn.execute("SELECT id, result FROM operations WHERE kind = 'import'").fetchall():
+        result = json.loads(result)
+        if "actor" in result:
+            result["user_id"] = ids.get(result["actor"])
+        for choice in result.get("choices", []):
+            choice["user_id"] = ids.get(choice.get("actor"))
+        conn.execute("UPDATE operations SET result = ? WHERE id = ?", (json.dumps(result), id_))
+
+
+MIGRATIONS = [
+    _create_schema,
+    _add_users,
+]
+
+
+def _migrate(path: str) -> None:
+    with closing(sqlite3.connect(path, isolation_level=None)) as conn:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        for number, migration in enumerate(MIGRATIONS[version:], version + 1):
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                migration(conn)
+                conn.execute(f"PRAGMA user_version = {number}")
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
+
+AUDIT_SELECT = (
+    "SELECT audit.*, users.username AS user_username FROM audit"
+    " LEFT JOIN users ON users.id = audit.user_id"
+)
+
+
+def _audit_entry(row: sqlite3.Row) -> dict:
+    entry = dict(row)
+    user_id, username = entry.pop("user_id"), entry.pop("user_username")
+    user = None if user_id is None else {"id": user_id, "username": username}
+    return entry | {"user": user, "changes": json.loads(row["changes"])}
 
 
 def _now() -> str:
@@ -76,8 +167,8 @@ def _decode(row: sqlite3.Row) -> dict:
 class Store:
     def __init__(self, path: str):
         self.path = path
-        with closing(sqlite3.connect(self.path)) as conn:
-            conn.executescript(SCHEMA)
+        _migrate(path)
+        self.users = Users(path)
 
     def _execute(self, sql: str, *params) -> sqlite3.Cursor:
         with closing(sqlite3.connect(self.path)) as conn, conn:
@@ -127,15 +218,12 @@ class Store:
     ) -> dict:
         """Append an Audit entry made by a Caller, e.g. ("album.modify", "album:5", {...}, who)."""
         changes = asdict(changes) if is_dataclass(changes) else changes
-        entry = {"recorded_at": _now(), "client": by.client, "actor": by.actor, "action": action,
-                 "target": target, "operation_id": operation_id, "changes": changes}
-        entry["id"] = self._execute(
-            "INSERT INTO audit (recorded_at, client, actor, action, target, operation_id, changes)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
-            *(entry[k] for k in ("recorded_at", "client", "actor", "action", "target", "operation_id")),
-            json.dumps(changes),
+        id_ = self._execute(
+            "INSERT INTO audit (recorded_at, client, actor, user_id, action, target, operation_id, changes)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            _now(), by.client, by.actor, by.user_id, action, target, operation_id, json.dumps(changes),
         ).lastrowid
-        return entry
+        return self.audit_entry(id_)
 
     def audit_page(
         self,
@@ -144,32 +232,33 @@ class Store:
         target: str | None = None,
         actions: list[str] = (),
         operation_id: int | None = None,
-        actor: str | None = None,
+        user_id: int | None = None,
     ) -> tuple[int, list[dict]]:
         """Newest first."""
         where, params = ["1"], []
         if actions:
             where.append(f"action IN ({','.join('?' * len(actions))})")
             params += actions
-        for column, value in (("target", target), ("operation_id", operation_id), ("actor", actor)):
+        filters = (("target", target), ("operation_id", operation_id), ("user_id", user_id))
+        for column, value in filters:
             if value is not None:
-                where.append(f"{column} = ?")
+                where.append(f"audit.{column} = ?")
                 params.append(value)
         clause = " AND ".join(where)
         with closing(sqlite3.connect(self.path)) as conn:
             conn.row_factory = sqlite3.Row
             total = conn.execute(f"SELECT count(*) FROM audit WHERE {clause}", params).fetchone()[0]
             rows = conn.execute(
-                f"SELECT * FROM audit WHERE {clause} ORDER BY id DESC LIMIT ? OFFSET ?",
+                f"{AUDIT_SELECT} WHERE {clause} ORDER BY audit.id DESC LIMIT ? OFFSET ?",
                 [*params, limit, offset],
             ).fetchall()
-        return total, [dict(row) | {"changes": json.loads(row["changes"])} for row in rows]
+        return total, [_audit_entry(row) for row in rows]
 
     def audit_entry(self, id_: int) -> dict | None:
         with closing(sqlite3.connect(self.path)) as conn:
             conn.row_factory = sqlite3.Row
-            row = conn.execute("SELECT * FROM audit WHERE id = ?", (id_,)).fetchone()
-        return None if row is None else dict(row) | {"changes": json.loads(row["changes"])}
+            row = conn.execute(f"{AUDIT_SELECT} WHERE audit.id = ?", (id_,)).fetchone()
+        return None if row is None else _audit_entry(row)
 
     def audit_entries(
         self, operation_id: int | None = None, targets: list[str] = ()
@@ -177,17 +266,17 @@ class Store:
         """Every matching entry, oldest first: by Import or Modification, or by target."""
         where, params = ["1"], []
         if operation_id is not None:
-            where.append("operation_id = ?")
+            where.append("audit.operation_id = ?")
             params.append(operation_id)
         if targets:
-            where.append(f"target IN ({','.join('?' * len(targets))})")
+            where.append(f"audit.target IN ({','.join('?' * len(targets))})")
             params += targets
         with closing(sqlite3.connect(self.path)) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
-                f"SELECT * FROM audit WHERE {' AND '.join(where)} ORDER BY id", params
+                f"{AUDIT_SELECT} WHERE {' AND '.join(where)} ORDER BY audit.id", params
             ).fetchall()
-        return [dict(row) | {"changes": json.loads(row["changes"])} for row in rows]
+        return [_audit_entry(row) for row in rows]
 
     def update(self, id_: int, status: str, result: dict) -> None:
         self._execute(

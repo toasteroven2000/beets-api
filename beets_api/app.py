@@ -12,7 +12,7 @@ from typing import Annotated, Literal
 
 from beets import config
 from beets.dbcore.query import ParsingError
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, responses
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, responses
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -28,6 +28,7 @@ from .removals import Removals
 from .roots import Roots
 from .store import Store
 from .trash import Trash
+from .users import User, UserPage
 
 log = logging.getLogger(__name__)
 
@@ -187,12 +188,12 @@ def create_app() -> FastAPI:
         target: str | None = None,
         action: Annotated[list[str], Query()] = [],
         operation_id: int | None = None,
-        actor: str | None = None,
+        user_id: int | None = None,
         limit: Limit = 50,
         offset: Annotated[int, Query(ge=0)] = 0,
     ):
         """Every change made to the Library through the API, newest first."""
-        total, entries = store.audit_page(limit, offset, target, action, operation_id, actor)
+        total, entries = store.audit_page(limit, offset, target, action, operation_id, user_id)
         return {"total": total, "limit": limit, "offset": offset, "results": entries}
 
     @app.get("/audit/{id_}")
@@ -333,4 +334,24 @@ def create_app() -> FastAPI:
     def abort_import(id_: int, who: Annotated[Caller, Depends(caller)]):
         return imports.abort(id_, who)
 
+    # Features of beets-api itself, which beets has no equivalent of.
+    ext = APIRouter(prefix="/ext", tags=["ext"])
+
+    @ext.get("/users", response_model=UserPage)
+    def list_users(
+        username: Annotated[str | None, Query(description="Only the User with exactly this username.")] = None,
+        limit: Limit = 50,
+        offset: Annotated[int, Query(ge=0)] = 0,
+    ):
+        """Everyone who has made a change through the API, oldest first."""
+        total, users = store.users.page(limit, offset, username)
+        return {"total": total, "limit": limit, "offset": offset, "results": users}
+
+    @ext.get("/users/{id_}", response_model=User, responses={404: {"description": "No User has this id"}})
+    def get_user(id_: int):
+        if (user := store.users.get(id_)) is None:
+            raise HTTPException(404, "user not found")
+        return user
+
+    app.include_router(ext)
     return app
