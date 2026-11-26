@@ -2,6 +2,10 @@
 
 It takes effect straight away, with no Preview. Several can run at once; each
 claims the Items it will look up, so no two work on the same one.
+
+Items that have lyrics are skipped unless the fetch is forced. A forced fetch
+never leaves an Item worse off: its lyrics stay when nothing is found, or when
+only plain ones are found for synced ones.
 """
 
 import logging
@@ -48,7 +52,7 @@ class LyricsFetches:
         with self.lock:
             for item in matched:
                 entry = {"id": item.id, "outcome": None}
-                if item.lyrics:
+                if item.lyrics and not request["force"]:
                     entry["outcome"] = "had_lyrics"
                 elif item.id in self.claimed:
                     entry["outcome"] = "in_another_fetch"
@@ -60,7 +64,9 @@ class LyricsFetches:
             result = {"write": ui.should_write(), "items": entries}
             id_ = self.store.create(KIND, "running", request, result)
             threading.Thread(
-                target=self._run, args=(id_, plugin, result, claim, caller), daemon=True
+                target=self._run,
+                args=(id_, plugin, result, claim, request["force"], caller),
+                daemon=True,
             ).start()
         except BaseException:
             self._release(claim)
@@ -77,14 +83,18 @@ class LyricsFetches:
         with self.lock:
             self.claimed.difference_update(e["id"] for e in entries)
 
-    def _run(self, id_: int, plugin, result: dict, claimed: list[dict], caller: Caller) -> None:
+    def _run(
+        self, id_: int, plugin, result: dict, claimed: list[dict], force: bool, caller: Caller
+    ) -> None:
         progress = Progress(self.store, id_, interval=0.5)
         status = "completed"
         try:
             with self.lib.music_dir_context():
                 for entry in claimed:
                     try:
-                        entry.update(self._fetch(id_, plugin, entry["id"], result["write"], caller))
+                        entry.update(
+                            self._fetch(id_, plugin, entry["id"], result["write"], force, caller)
+                        )
                     except Exception as exc:
                         log.exception("lyrics fetch %s failed on item %s", id_, entry["id"])
                         entry.update(outcome="failed", error=str(exc))
@@ -97,20 +107,32 @@ class LyricsFetches:
             self._release(claimed)
             self.store.update(id_, status, result)
 
-    def _fetch(self, id_: int, plugin, item_id: int, write: bool, caller: Caller) -> dict:
+    def _fetch(
+        self, id_: int, plugin, item_id: int, write: bool, force: bool, caller: Caller
+    ) -> dict:
         item = self.lib.get_item(item_id)
         if item is None:
             return {"outcome": "failed", "error": "the Item is no longer in the Library"}
-        if item.lyrics:
+        if item.lyrics and not force:
             return {"outcome": "had_lyrics"}
         old = item.lyrics
+        before = _lyrics_fields(plugin, item)
+        had_synced = bool(old) and Lyrics.from_item(item).synced
+        # beets skips an Item with lyrics unless its config forces it, which would
+        # affect Imports too, so it is given the Item without them. Not stored.
+        item.lyrics = ""
         # beets' own lookup and storing. The tags are written below instead, as
         # beets doesn't say whether its write worked.
         plugin.add_item_lyrics(item, False)
         item = self.lib.get_item(item_id)  # as it is now: the lookup takes a while
         new = item.lyrics
+        fallback = config["lyrics"]["fallback"].get()
         if new == old:
-            return {"outcome": "not_found"}
+            # Finding nothing and finding the same lyrics look alike from here.
+            return {"outcome": "unchanged" if old else "not_found"}
+        if old and (new == fallback or (had_synced and not Lyrics.from_item(item).synced)):
+            _restore(item, before)
+            return {"outcome": "unchanged"}
         self.store.audit(
             "item.lyrics", f"item:{item_id}", {"lyrics": {"old": old, "new": new}}, caller, id_
         )
@@ -120,8 +142,22 @@ class LyricsFetches:
             write_failed = not item.try_write(tags={"synced_lyrics": lyrics.sylt if lyrics.synced else None})
             if not write_failed:
                 item.store()  # the file's new modification time
-        if new == config["lyrics"]["fallback"].get():
+        if new == fallback:
             outcome = "not_found"
         else:
             outcome = "synced" if lyrics.synced else "plain"
         return {"outcome": outcome, "write_failed": write_failed}
+
+
+def _lyrics_fields(plugin, item) -> dict:
+    """The lyrics an Item has, with what beets records about where they came from."""
+    names = ["lyrics", *(n for n in plugin.item_types if n.startswith("lyrics_"))]
+    return {n: item[n] for n in names if n in item.keys()}
+
+
+def _restore(item, fields: dict) -> None:
+    for name in [n for n in item.keys() if n.startswith("lyrics_") and n not in fields]:
+        del item[name]
+    for name, value in fields.items():
+        item[name] = value
+    item.store()

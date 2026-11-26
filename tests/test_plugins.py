@@ -13,12 +13,12 @@ SYNCED = "[00:01.00] placeholder line\n[00:05.00] another line"
 PLAIN = "placeholder line\nanother line"
 
 
-def make_env(tmp_path, monkeypatch, configured, write="yes"):
+def make_env(tmp_path, monkeypatch, configured, write="yes", lyrics=""):
     home = tmp_path / "home"
     home.mkdir()
     (home / "config.yaml").write_text(
         f"directory: Music\nlibrary: library.db\nplugins: {configured}\n"
-        f"lyrics:\n  auto: no\n  synced: yes\nimport:\n  copy: yes\n  autotag: no\n  write: {write}\n"
+        f"lyrics:\n  auto: no\n  synced: yes\n{lyrics}import:\n  copy: yes\n  autotag: no\n  write: {write}\n"
     )
     monkeypatch.setenv("BEETSDIR", str(home))
     monkeypatch.delenv("BEETS_API_DB", raising=False)
@@ -165,3 +165,68 @@ def test_a_finished_fetch_releases_its_items(lyrics_env, monkeypatch):
     finder(monkeypatch, {"One": ValueError("boom")})
     assert outcomes(done(env, start(env, album))) == ["failed"]
     assert outcomes(done(env, start(env, album))) == ["failed"]
+
+
+def refetch(env, album):
+    response = env.client.post(
+        "/plugins/lyrics/fetches", json={"scope": "album", "query": f"id:{album.id}", "force": True}
+    )
+    assert response.status_code == 202, response.text
+    return done(env, response.json())
+
+
+def with_lyrics(env, **by_title):
+    album = env.seed_album(titles=tuple(by_title))
+    for item in album.items():
+        item.lyrics = by_title[item.title]
+        item.store()
+    return album
+
+
+def lyrics_audit(env, op):
+    return env.client.get("/audit", params={"operation_id": op["id"], "action": "item.lyrics"}).json()["results"]
+
+
+def test_a_forced_fetch_replaces_lyrics(lyrics_env, monkeypatch):
+    env = lyrics_env
+    album = with_lyrics(env, Better="old words", Newer="[00:01.00] old words")
+    asked = finder(monkeypatch, {"Better": SYNCED, "Newer": SYNCED})
+    op = refetch(env, album)
+    assert sorted(asked) == ["Better", "Newer"]
+    assert outcomes(op) == ["synced", "synced"]
+    assert [i.lyrics for i in env.lib.items()] == [SYNCED, SYNCED]
+    assert MediaFile(env.lib.items()[0].filepath).lyrics == SYNCED
+    old = {e["changes"]["lyrics"]["old"] for e in lyrics_audit(env, op)}
+    assert old == {"old words", "[00:01.00] old words"}
+
+
+@pytest.mark.parametrize("fallback", ["", "  fallback: no lyrics here\n"])
+def test_a_forced_fetch_keeps_lyrics_when_nothing_better_is_found(tmp_path, monkeypatch, fallback):
+    env = make_env(tmp_path, monkeypatch, "[lyrics]", lyrics=fallback)
+    with env.client:
+        album = with_lyrics(env, Missing="old words", Synced=SYNCED)
+        before = {i.title: MediaFile(i.filepath).lyrics for i in env.lib.items()}
+        finder(monkeypatch, {"Synced": PLAIN})
+        op = refetch(env, album)
+        assert outcomes(op) == ["unchanged", "unchanged"]
+        items = {i.title: i for i in env.lib.items()}
+        assert (items["Missing"].lyrics, items["Synced"].lyrics) == ("old words", SYNCED)
+        assert items["Synced"].get("lyrics_backend") is None
+        assert {i.title: MediaFile(i.filepath).lyrics for i in items.values()} == before
+        assert lyrics_audit(env, op) == []
+
+
+def test_a_forced_fetch_that_finds_the_same_lyrics_changes_nothing(lyrics_env, monkeypatch):
+    env = lyrics_env
+    album = with_lyrics(env, Same=PLAIN)
+    finder(monkeypatch, {"Same": PLAIN})
+    op = refetch(env, album)
+    assert outcomes(op) == ["unchanged"]
+    assert lyrics_audit(env, op) == []
+
+
+def test_a_forced_fetch_looks_up_items_without_lyrics_too(lyrics_env, monkeypatch):
+    env = lyrics_env
+    album = env.seed_album(titles=("New", "Gone"))
+    finder(monkeypatch, {"New": PLAIN})
+    assert outcomes(refetch(env, album)) == ["plain", "not_found"]

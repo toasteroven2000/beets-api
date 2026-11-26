@@ -69,6 +69,8 @@ class PurgeRequest(BaseModel):
 class LyricsFetchRequest(BaseModel):
     scope: Literal["item", "album"]
     query: str
+    # True looks up again the Items that already have lyrics, like `beet lyrics -f`.
+    force: bool = False
 
 
 class ImportRequest(BaseModel):
