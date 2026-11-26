@@ -22,7 +22,9 @@ from .imports import Imports
 from .art import AlbumArt
 from .audio import audio_response
 from .library import default_store_path, open_library, to_json
+from .lyrics import LyricsFetches
 from .modify import Modifications
+from .plugin_status import plugin_status
 from .purges import Purges
 from .removals import Removals
 from .roots import Roots
@@ -62,6 +64,11 @@ class RemovalRequest(BaseModel):
 class PurgeRequest(BaseModel):
     folders: list[str] | None = None
     older_than: datetime | None = None
+
+
+class LyricsFetchRequest(BaseModel):
+    scope: Literal["item", "album"]
+    query: str
 
 
 class ImportRequest(BaseModel):
@@ -115,6 +122,8 @@ def create_app() -> FastAPI:
         trash.warn_if_inside(roots)
     imports = Imports(lib, store, trash, roots)
     art = AlbumArt(lib, store, trash)
+    lyrics = LyricsFetches(lib, store)
+    configured_plugins = plugin_status()  # beets loaded them when the Library opened
 
     app = FastAPI(title="beets-api", default_response_class=JSONResponse)
     app.state.lib = lib
@@ -205,6 +214,21 @@ def create_app() -> FastAPI:
     @app.get("/config")
     def get_config():
         return config.flatten(redact=True)
+
+    @app.get("/plugins")
+    def get_plugins():
+        """Each configured Plugin, whether beets loaded it, and why not."""
+        return configured_plugins
+
+    # Plugin endpoints: each works only while its Plugin is loaded.
+    @app.post("/plugins/lyrics/fetches", status_code=202)
+    def create_lyrics_fetch(body: LyricsFetchRequest, who: Annotated[Caller, Depends(caller)]):
+        """Fetch lyrics for what a query matches, like `beet lyrics`. Poll until not `running`."""
+        return lyrics.create(body.model_dump(), who)
+
+    @app.get("/plugins/lyrics/fetches/{id_}")
+    def get_lyrics_fetch(id_: int):
+        return lyrics.get(id_)
 
     @app.post("/modifications", status_code=202)
     def create_modification(body: ModificationRequest):

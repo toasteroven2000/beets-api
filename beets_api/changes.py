@@ -5,7 +5,8 @@ with the same classes, so a field added or renamed on one side fails loudly on
 the other instead of being missed. The JSON keys are the field names.
 
 A Modification's changes are not here: they are a diff keyed by whatever field
-names the Modification touched, `{field: {"old": ..., "new": ...}}`.
+names the Modification touched, `{field: {"old": ..., "new": ...}}`. A Lyrics
+fetch's (`item.lyrics`) are the same diff, of `lyrics`.
 """
 
 from dataclasses import dataclass, field
