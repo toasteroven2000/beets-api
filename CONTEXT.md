@@ -105,5 +105,13 @@ _Avoid_: Plugin
 ### Beets extensions
 
 **Plugin**:
-An optional beets extension enabled in config, which can add commands, metadata sources or import steps.
+An optional beets extension, which can add commands, metadata sources or import steps. A Plugin is _configured_ when beets' config lists it, and _loaded_ when beets actually started it; a configured Plugin can fail to load. Only a loaded Plugin's features are offered.
 _Avoid_: Addon, extension
+
+**Plugin endpoint**:
+An endpoint under `/plugins/<name>/` for a feature a beets Plugin provides, available only while that Plugin is loaded. The counterpart of an Extension endpoint, which is for beets-api's own features.
+_Avoid_: Extension endpoint
+
+**Lyrics fetch**:
+One request to fetch lyrics for the Items or Albums a query matches, using the lyrics Plugin, like `beet lyrics`. It takes effect straight away, with no Preview. It skips Items that already have lyrics, and Items another running Lyrics fetch is working on. What it finds is stored in the Library and, when beets writes tags, in the files, with timestamps when the lyrics are synced.
+_Avoid_: Lyrics job, lyrics import, lyrics download
